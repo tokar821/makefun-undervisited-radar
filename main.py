@@ -1,121 +1,142 @@
-import json, math, os, statistics as st
+"""Undervisited Radar: rank the eligible games likeliest to pass 100,000 visits within 30 days.
 
-# Logistic weights over feats() (raw, unscaled), fitted offline on the 12 practice weeks with an L2 penalty of 1 on all
-# but the intercept: leave-one-week-out CV put lambda 1 at mean NDCG 0.714 (11/12 weeks over the 0.4 bar) vs 0.586 at 20.
-W = [-13, -0.097738, 0.011781, 0.98065, 0.49833, -0.47926, 0.35818, 0.9538, -0.11144, 0.13268, 0.67716, -0.42392,
-     2.7524, 0.23195, 0.89593, 0.36104, 0.31813, -0.85117, -0.89111, 0.251, 1.7106, 0.65873, 0.74863, 0.19728, -1.0429,
-     -0.27897, 0.96388, 0.43171, 1.7324, -1.4647, 0.22902]
-EMPTY_DRIFT = -0.115
+Reads every /input/<id>.in snapshot and writes /output/<id>.out as {"ranked": [...]}.
+Pure standard library; weights are fitted offline on the practice weeks and kept inline.
+"""
+import json
+import math
+import os
+import sys
+
+ELIGIBLE_MAX = 25000
+TARGET = 100000
+HORIZON = 30
+
+# Logistic weights over FEATURES, fitted on all 12 practice weeks at L2 strength 10
+# (the strength leave-one-week-out CV preferred; held-out mean score 0.65, 10/12 weeks >= 0.4).
+FEATURES = ["bias", "proj", "slope", "level", "need", "fav", "sess", "spike", "young", "drift", "drift_slope"]
+WEIGHTS = [-12.0481, 0.4477, 0.3070, 0.5337, 0.2865, 1.1075, 0.7899, -0.6015, 0.0637, 2.7709, 0.7989]
+
+# Week-drift gates: below NOTHING_DRIFT nothing is expected to break out.
+NOTHING_DRIFT = -0.22
 
 
-def tsl(y):  # Theil-Sen slope
-    m = len(y)
-    if m < 3:
+def median(xs):
+    s = sorted(xs)
+    n = len(s)
+    if n == 0:
         return 0.0
-    return st.median([(y[j] - y[i]) / (j - i) for i in range(m) for j in range(i + 1, m)])
+    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
 
 
-def ols(y):
-    m = len(y)
-    if m < 2:
+def active_days(d):
+    """Daily counts from the first non-zero day on (the game's own history inside the window)."""
+    for i, v in enumerate(d):
+        if v > 0:
+            return d[i:]
+    return []
+
+
+def robust_slope(d):
+    """Theil-Sen slope of log daily visits: the median of all pairwise slopes, so a single spike barely moves it."""
+    y = [math.log(v + 1.0) for v in d]
+    n = len(y)
+    if n < 2:
         return 0.0
-    mx, my = (m - 1) / 2, sum(y) / m
-    return sum((i - mx) * (v - my) for i, v in enumerate(y)) / sum((i - mx) ** 2 for i in range(m))
+    return median([(y[j] - y[i]) / (j - i) for i in range(n) for j in range(i + 1, n)])
 
 
-def clean(d):  # replace one-day spikes by the median of their neighbours
-    n, out = len(d), list(d)
-    for i in range(n):
-        nb = [d[j] for j in range(max(0, i - 3), min(n, i + 4)) if j != i]
-        m = st.median(nb)
-        if d[i] > 2.2 * m + 20:
-            out[i] = m
-    return out
-
-
-def drift(games):  # median 7-day log change of established games: the week's platform drift
-    r = []
+def week_drift(games):
+    """Median 14-day log growth of established games: the platform-wide drift that marks the kind of week."""
+    slopes = []
     for g in games:
-        try:  # a malformed game is skipped, not allowed to sink the whole week
-            if g["visits"] >= 25000 and g["days_since_release"] >= 60:
-                a, b = sum(g["daily_visits"][:7]), sum(g["daily_visits"][7:])
-                if a > 0 and b > 0:
-                    r.append(math.log(b / a))
+        try:
+            if g["visits"] >= ELIGIBLE_MAX and g["days_since_release"] >= 14:
+                slopes.append(robust_slope(g["daily_visits"]))
         except (KeyError, TypeError, ValueError):
             continue
-    return st.median(r) if r else 0.0
+    return 13.0 * median(slopes) if slopes else 0.0
 
 
-def feats(x, w):
-    d = x["daily_visits"]
-    n = max(1, min(len(d), x["days_since_release"]))
-    dd = d[len(d) - n:]
-    ys = [math.log(v + 10) for v in dd]
-    cs = [math.log(v + 10) for v in clean(dd)] if n >= 5 else ys
-    lev = st.median(ys[-3:])
-    r14, c14 = tsl(ys), tsl(cs)
-    L = 1.0 if n <= 3 else 0.0
-    Y = 1.0 if 3 < n < 14 else 0.0
-    M = 1 - L
-    fr = x["favorites"] / max(1, x["visits"])
-    ses = math.log(x["avg_session_min"] + 1)
-    spike = max(ys) - lev
-    since = (n - 1 - max(range(n), key=lambda i: ys[i])) / max(1, n - 1)
-    resid = st.pstdev([ys[i] - ys[i - 1] for i in range(1, n)]) if n >= 3 else 0.0
-    return [1, lev, math.log((100000 - x["visits"]) / 30), r14 * M, tsl(ys[-7:]) * M, spike, fr, ses, L, L * fr,
-            L * ses, L * lev, w, w * r14 * M, w * L,
-            lev - st.median(ys), (tsl(ys[-4:]) if n >= 4 else 0.0) * M, since * M, Y, Y * r14,
-            max(0, r14) * ses, max(0, r14) * fr * 10,
-            ols(ys) * M, ols(ys[-7:]) * M, resid, math.log(x["visits"] + 10),
-            c14 * M, tsl(cs[-7:]) * M, sum(cs[-3:]) / len(cs[-3:]), max(ys) - max(cs), w * c14 * M]
+def features(g, drift):
+    d = [max(0, int(v)) for v in g["daily_visits"]]
+    a = active_days(d)
+    visits = int(g["visits"])
+    need = max(1.0, TARGET - visits)
+    slope = robust_slope(a) if len(a) >= 3 else 0.0
+    # level: median of the last three days, so a spike on the last day does not count as the run rate
+    tail = a[-3:] if a else [0]
+    level = median(tail)
+    s = max(-0.1, min(0.2, slope))
+    if abs(s) < 1e-9:
+        proj = level * HORIZON
+    else:
+        proj = level * math.exp(s) * (math.exp(s * HORIZON) - 1.0) / (math.exp(s) - 1.0)
+    base = median(a) if a else 0.0
+    spike = math.log((max(a) + 1.0) / (base + 1.0)) if a else 0.0
+    fav = g["favorites"] / max(1.0, visits)
+    return [
+        1.0,
+        math.log((proj + 1.0) / need),
+        slope * 10.0,
+        math.log(level + 1.0),
+        math.log(need),
+        min(fav, 0.3) * 10.0,
+        math.log(float(g["avg_session_min"]) + 1.0),
+        spike,
+        1.0 if len(a) <= 5 else 0.0,
+        drift,
+        drift * slope * 10.0,
+    ]
 
 
-def solve(snap):
-    games = snap["games"]
-    w = drift(games)
-    if w < EMPTY_DRIFT:  # platform clearly shrinking: a week where nothing breaks out
+def score(x, w=None):
+    w = WEIGHTS if w is None else w
+    z = sum(a * b for a, b in zip(x, w))
+    z = max(-30.0, min(30.0, z))
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+def rank(snapshot):
+    games = snapshot.get("games", [])
+    drift = week_drift(games)
+    if drift < NOTHING_DRIFT:
         return []
-    sc = []
-    for x in games:
-        try:  # one malformed game drops out alone instead of emptying the whole week's answer
-            if not x["visits"] < 25000:
+    scored = []
+    for g in games:
+        try:
+            if not isinstance(g["id"], str) or int(g["visits"]) >= ELIGIBLE_MAX:
                 continue
-            s = sum(a * b for a, b in zip(W, feats(x, w)))
-            sc.append((1 / (1 + math.exp(-max(-30.0, min(30.0, s)))), str(x["id"])))
+            scored.append((score(features(g, drift)), g["id"]))
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
             continue
-    if not sc:
-        return []
-    sc.sort(key=lambda t: (-t[0], t[1]))
-    p = [a for a, _ in sc]
-    if len(games) < 20:  # tiny brief-style example: plain probability cut
-        return [i for a, i in sc if a >= 0.5][:10] or [i for _, i in sc[:1]]
-    # list length maximising expected normalised DCG, the breakout count taken as the summed probability
-    nb = round(sum(p))
-    best, bk = -1.0, 1
-    for k in range(1, min(10, len(p)) + 1):
-        m = max(k, min(10, nb))
-        e = sum(p[i] / math.log2(i + 2) for i in range(k)) / sum(1 / math.log2(i + 2) for i in range(m))
-        if e > best:
-            best, bk = e, k
-    return [i for _, i in sc[:bk]]
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    k = pick_count([p for p, _ in scored], drift)
+    return [gid for _, gid in scored[:k]]
+
+
+def pick_count(probs, drift):
+    """List length: the expected number of breakouts, rounded, kept within 1..10."""
+    if not probs:
+        return 0
+    return max(1, min(10, int(round(sum(probs)))))
 
 
 def main():
-    src = "/input" if os.path.isdir("/input") else "input"
-    dst = "/output" if os.path.isdir("/output") or src == "/input" else "output"
-    os.makedirs(dst, exist_ok=True)
-    for f in sorted(os.listdir(src)):
-        if not f.endswith(".in"):
+    in_dir = sys.argv[1] if len(sys.argv) > 1 else "/input"
+    out_dir = sys.argv[2] if len(sys.argv) > 2 else "/output"
+    os.makedirs(out_dir, exist_ok=True)
+    for name in sorted(os.listdir(in_dir)):
+        if not name.endswith(".in"):
             continue
-        with open(os.path.join(src, f), encoding="utf-8-sig") as fh:
-            snap = json.loads(fh.read())
         try:
-            ranked = solve(snap)
+            with open(os.path.join(in_dir, name), encoding="utf-8-sig") as f:
+                ranked = rank(json.load(f))
         except Exception:
             ranked = []
-        with open(os.path.join(dst, f[:-3] + ".out"), "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ranked": ranked}) + "\n")
+        with open(os.path.join(out_dir, name[:-3] + ".out"), "w", encoding="utf-8") as f:
+            json.dump({"ranked": ranked}, f)
+            f.write("\n")
 
 
 if __name__ == "__main__":

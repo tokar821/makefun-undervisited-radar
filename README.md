@@ -1,26 +1,22 @@
-# makefun-undervisited-radar
+# Undervisited Radar bot
 
-[![make.fun bounty](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/tokar821/makefun-undervisited-radar/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/tokar821/makefun-undervisited-radar/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-
-Entry for the [make.fun](https://make.fun) bounty [Undervisited Radar: Rank the Next Roblox Breakout](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4).
-
-`main.py` (Python 3.13, standard library only) reads each snapshot `/input/<id>.in` (or `input/`)
-and writes `/output/<id>.out` as `{"ranked": [...]}`: up to 10 eligible games (under 25,000 visits)
-most likely to pass 100,000 visits in the next 30 days.
+Entry for the make.fun bounty *Undervisited Radar: Rank the Next Roblox Breakout*.
+`main.py` (Python 3.13, standard library only) reads each `/input/<id>.in` snapshot and writes
+`/output/<id>.out` as `{"ranked": [...]}`: up to 10 games under 25,000 visits, likeliest first,
+to pass 100,000 visits within 30 days.
 
 How it works:
 
-1. **Week type** - the median log-change (last 7 days vs. first 7) of established games tells whether the
-   platform is shrinking, flat or surging. A clearly shrinking platform -> empty list.
-2. **Per-game probability** - a logistic model (weights fitted offline on the 12 practice weeks) over robust
-   growth features: Theil-Sen and least-squares log slopes, the same slopes on a spike-cleaned series (one-day
-   spikes replaced by their neighbours' median), recent level vs. the daily rate needed to reach 100k,
-   spike/peak decay, launch age, favorites ratio and session length, and their interaction with the week drift.
-   The feature set and the L2 strength were chosen by leave-one-week-out cross-validation on the 12 practice weeks:
-   lambda 1 on the raw features gives a held-out mean NDCG of 0.714 (11 of 12 weeks over the 0.4 bar), against
-   0.586 (10 of 12) for the earlier lambda 20. One malformed game is skipped on its own rather than emptying a week.
-3. **List length** - picks the k that maximises the expected normalised DCG under those probabilities.
+- **Week gate.** The platform drift is the median spike-robust (Theil-Sen) log slope of the established
+  games (25,000+ visits) over the 14 days. Weeks where nothing breaks out drift down hardest
+  (about -0.31 on the practice weeks, against -0.15 or above for quiet weeks), so a drift below -0.22 gives an empty list.
+- **Per-game score.** Logistic regression over 11 features: a 30-day projection of the current run rate
+  (median of the last 3 days) grown at the game's Theil-Sen slope, against the visits it still needs;
+  the slope; the run rate; the visits needed; favorites ratio; session length; a one-day-spike measure;
+  a just-launched flag; and the week drift, alone and times the slope.
+- **List length.** The expected number of breakouts, `round(sum p)`, clamped to 1..10.
 
-License: MIT.
+The weights were fitted on the kit's 12 practice weeks with L2 strength 10, chosen by
+leave-one-week-out cross-validation (held-out mean score 0.65, 10 of 12 weeks at or above 0.4).
+
+Run locally: `python main.py <input_dir> <output_dir>` (defaults `/input`, `/output`).
