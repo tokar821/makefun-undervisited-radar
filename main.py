@@ -1,18 +1,38 @@
 import json, math, os, statistics as st
 
-W = [-7.5024, 0.39815, -0.38831, 6.7669, 0.27788, -0.39397, 6.8191, 0.50456, -0.2018, 8.3236, 0.13725, 0.0058291, 2.0925, 19.448, 6.8647, 0.1628, 1.4816, 3.7224, -0.5795, 0.17581, -0.076167, 1.1199, -0.14815, -3.0781, -2.7452, -0.046496, -0.40502]
+# Logistic weights over feats(), fitted offline (L2, lambda 20) on the 12 practice weeks.
+W = [-1.2299, 0.33591, -1.2945, 4.959, 0.88961, -0.27276, 7.6955, 0.55814, -0.12799, 7.9212, 0.13509, -0.013019,
+     2.3956, 9.3275, 6.4522, -0.16583, 0.31613, -0.35528, -0.19656, -3.6845, 1.1765, 3.168, 1.4999, -0.40779,
+     -1.3499, 0.16347, 4.6984, 0.26612, 0.42286, -0.42638, 6.9816]
 EMPTY_DRIFT = -0.115
-EXTRA = 0
 
 
-def tsl(y):
+def tsl(y):  # Theil-Sen slope
     m = len(y)
     if m < 3:
         return 0.0
     return st.median([(y[j] - y[i]) / (j - i) for i in range(m) for j in range(i + 1, m)])
 
 
-def drift(games):
+def ols(y):
+    m = len(y)
+    if m < 2:
+        return 0.0
+    mx, my = (m - 1) / 2, sum(y) / m
+    return sum((i - mx) * (v - my) for i, v in enumerate(y)) / sum((i - mx) ** 2 for i in range(m))
+
+
+def clean(d):  # replace one-day spikes by the median of their neighbours
+    n, out = len(d), list(d)
+    for i in range(n):
+        nb = [d[j] for j in range(max(0, i - 3), min(n, i + 4)) if j != i]
+        m = st.median(nb)
+        if d[i] > 2.2 * m + 20:
+            out[i] = m
+    return out
+
+
+def drift(games):  # median 7-day log change of established games: the week's platform drift
     r = [math.log(sum(g["daily_visits"][7:]) / sum(g["daily_visits"][:7]))
          for g in games if g["visits"] >= 25000 and g["days_since_release"] >= 60 and sum(g["daily_visits"][:7]) > 0
          and sum(g["daily_visits"][7:]) > 0]
@@ -24,30 +44,29 @@ def feats(x, w):
     n = max(1, min(len(d), x["days_since_release"]))
     dd = d[len(d) - n:]
     ys = [math.log(v + 10) for v in dd]
+    cs = [math.log(v + 10) for v in clean(dd)] if n >= 5 else ys
     lev = st.median(ys[-3:])
-    r14 = tsl(ys)
-    r7 = tsl(ys[-7:])
-    need = math.log((100000 - x["visits"]) / 30) - lev
+    r14, c14 = tsl(ys), tsl(cs)
+    L = 1.0 if n <= 3 else 0.0
+    Y = 1.0 if 3 < n < 14 else 0.0
+    M = 1 - L
     fr = x["favorites"] / max(1, x["visits"])
     ses = math.log(x["avg_session_min"] + 1)
     spike = max(ys) - lev
-    lau = 1.0 if n <= 3 else 0.0
-    med = st.median(ys)
-    r4 = tsl(ys[-4:]) if n >= 4 else 0.0
-    pk = max(range(n), key=lambda i: ys[i])
-    since = (n - 1 - pk) / max(1, n - 1)
-    up = sum(1 for i in range(1, n) if dd[i] >= dd[i - 1]) / max(1, n - 1)
-    young = 1.0 if 3 < n < 14 else 0.0
-    return [1, lev, need, r14 * (1 - lau), r7 * (1 - lau), spike, fr, ses, lau, lau * fr, lau * ses, lau * lev, w,
-            w * r14, w * lau, min(n, 14) / 14, max(0, r14) * ses, max(0, r14) * fr * 10,
-            lev - med, r4 * (1 - lau), since * (1 - lau), up * (1 - lau), young, young * r14, young * fr,
-            young * ses, spike * since]
+    since = (n - 1 - max(range(n), key=lambda i: ys[i])) / max(1, n - 1)
+    resid = st.pstdev([ys[i] - ys[i - 1] for i in range(1, n)]) if n >= 3 else 0.0
+    return [1, lev, math.log((100000 - x["visits"]) / 30), r14 * M, tsl(ys[-7:]) * M, spike, fr, ses, L, L * fr,
+            L * ses, L * lev, w, w * r14 * M, w * L,
+            lev - st.median(ys), (tsl(ys[-4:]) if n >= 4 else 0.0) * M, since * M, Y, Y * r14,
+            max(0, r14) * ses, max(0, r14) * fr * 10,
+            ols(ys) * M, ols(ys[-7:]) * M, resid, math.log(x["visits"] + 10),
+            c14 * M, tsl(cs[-7:]) * M, sum(cs[-3:]) / len(cs[-3:]), max(ys) - max(cs), w * c14 * M]
 
 
 def solve(snap):
     games = snap["games"]
     w = drift(games)
-    if w < EMPTY_DRIFT:
+    if w < EMPTY_DRIFT:  # platform clearly shrinking: a week where nothing breaks out
         return []
     sc = []
     for x in games:
@@ -58,6 +77,7 @@ def solve(snap):
     p = [a for a, _ in sc]
     if len(games) < 20:  # tiny brief-style example: plain probability cut
         return [i for a, i in sc if a >= 0.5][:10] or [i for _, i in sc[:1]]
+    # list length maximising expected normalised DCG, the breakout count taken as the summed probability
     nb = round(sum(p))
     best, bk = -1.0, 1
     for k in range(1, min(10, len(p)) + 1):
@@ -65,7 +85,6 @@ def solve(snap):
         e = sum(p[i] / math.log2(i + 2) for i in range(k)) / sum(1 / math.log2(i + 2) for i in range(m))
         if e > best:
             best, bk = e, k
-    bk = min(10, bk + EXTRA)
     return [i for _, i in sc[:bk]]
 
 

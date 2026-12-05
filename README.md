@@ -15,8 +15,10 @@ How it works:
 1. **Week type** - the median log-change (last 7 days vs. first 7) of established games tells whether the
    platform is shrinking, flat or surging. A clearly shrinking platform -> empty list.
 2. **Per-game probability** - a logistic model (weights fitted offline on the 12 practice weeks) over robust
-   growth features: Theil-Sen log slopes, recent level vs. the daily rate needed to reach 100k, spike/peak
-   decay, launch age, favorites ratio and session length, and their interaction with the week drift.
+   growth features: Theil-Sen and least-squares log slopes, the same slopes on a spike-cleaned series (one-day
+   spikes replaced by their neighbours' median), recent level vs. the daily rate needed to reach 100k,
+   spike/peak decay, launch age, favorites ratio and session length, and their interaction with the week drift.
+   The feature set and the L2 strength were chosen by leave-one-week-out cross-validation on the 12 practice weeks.
 3. **List length** - picks the k that maximises the expected normalised DCG under those probabilities.
 
 License: MIT.
