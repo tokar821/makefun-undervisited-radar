@@ -12,10 +12,10 @@ ELIGIBLE_MAX = 25000
 TARGET = 100000
 HORIZON = 30
 
-# Logistic weights over FEATURES, fitted on all 12 practice weeks at L2 strength 10
-# (the strength leave-one-week-out CV preferred; held-out mean score 0.65, 10/12 weeks >= 0.4).
-FEATURES = ["bias", "proj", "slope", "level", "need", "fav", "sess", "spike", "young", "drift", "drift_slope"]
-WEIGHTS = [-12.0481, 0.4477, 0.3070, 0.5337, 0.2865, 1.1075, 0.7899, -0.6015, 0.0637, 2.7709, 0.7989]
+# Logistic weights over FEATURES, fitted on the 9 practice weeks with breakouts at L2 strength 1
+# (leave-one-week-out CV: held-out mean score 0.61 on those weeks, 0.82 of the 0.2/0.4/0.6 bars passed).
+FEATURES = ["bias", "proj", "slope", "level", "fav", "sess", "spike", "young", "drift", "drift_slope", "old"]
+WEIGHTS = [-8.2839, 0.9717, -0.2980, 0.4518, 1.0001, 1.0474, -1.1156, 0.4341, 1.5544, 0.6764, 0.9803]
 
 # Week-drift gates: below NOTHING_DRIFT nothing is expected to break out.
 NOTHING_DRIFT = -0.22
@@ -80,13 +80,14 @@ def features(g, drift):
         math.log((proj + 1.0) / need),
         slope * 10.0,
         math.log(level + 1.0),
-        math.log(need),
         min(fav, 0.3) * 10.0,
         math.log(float(g["avg_session_min"]) + 1.0),
         spike,
         1.0 if len(a) <= 5 else 0.0,
         drift,
         drift * slope * 10.0,
+        # released before the 14-day window: steady growers with a history break out far more often than fresh launches
+        1.0 if int(g["days_since_release"]) > 14 else 0.0,
     ]
 
 
