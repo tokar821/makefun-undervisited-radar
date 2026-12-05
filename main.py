@@ -1,9 +1,10 @@
 import json, math, os, statistics as st
 
-# Logistic weights over feats(), fitted offline (L2, lambda 20) on the 12 practice weeks.
-W = [-1.2299, 0.33591, -1.2945, 4.959, 0.88961, -0.27276, 7.6955, 0.55814, -0.12799, 7.9212, 0.13509, -0.013019,
-     2.3956, 9.3275, 6.4522, -0.16583, 0.31613, -0.35528, -0.19656, -3.6845, 1.1765, 3.168, 1.4999, -0.40779,
-     -1.3499, 0.16347, 4.6984, 0.26612, 0.42286, -0.42638, 6.9816]
+# Logistic weights over feats() (raw, unscaled), fitted offline on the 12 practice weeks with an L2 penalty of 1 on all
+# but the intercept: leave-one-week-out CV put lambda 1 at mean NDCG 0.714 (11/12 weeks over the 0.4 bar) vs 0.586 at 20.
+W = [-13, -0.097738, 0.011781, 0.98065, 0.49833, -0.47926, 0.35818, 0.9538, -0.11144, 0.13268, 0.67716, -0.42392,
+     2.7524, 0.23195, 0.89593, 0.36104, 0.31813, -0.85117, -0.89111, 0.251, 1.7106, 0.65873, 0.74863, 0.19728, -1.0429,
+     -0.27897, 0.96388, 0.43171, 1.7324, -1.4647, 0.22902]
 EMPTY_DRIFT = -0.115
 
 
@@ -33,9 +34,15 @@ def clean(d):  # replace one-day spikes by the median of their neighbours
 
 
 def drift(games):  # median 7-day log change of established games: the week's platform drift
-    r = [math.log(sum(g["daily_visits"][7:]) / sum(g["daily_visits"][:7]))
-         for g in games if g["visits"] >= 25000 and g["days_since_release"] >= 60 and sum(g["daily_visits"][:7]) > 0
-         and sum(g["daily_visits"][7:]) > 0]
+    r = []
+    for g in games:
+        try:  # a malformed game is skipped, not allowed to sink the whole week
+            if g["visits"] >= 25000 and g["days_since_release"] >= 60:
+                a, b = sum(g["daily_visits"][:7]), sum(g["daily_visits"][7:])
+                if a > 0 and b > 0:
+                    r.append(math.log(b / a))
+        except (KeyError, TypeError, ValueError):
+            continue
     return st.median(r) if r else 0.0
 
 
@@ -70,9 +77,15 @@ def solve(snap):
         return []
     sc = []
     for x in games:
-        if x["visits"] < 25000:
+        try:  # one malformed game drops out alone instead of emptying the whole week's answer
+            if not x["visits"] < 25000:
+                continue
             s = sum(a * b for a, b in zip(W, feats(x, w)))
-            sc.append((1 / (1 + math.exp(-max(-30.0, min(30.0, s)))), x["id"]))
+            sc.append((1 / (1 + math.exp(-max(-30.0, min(30.0, s)))), str(x["id"])))
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            continue
+    if not sc:
+        return []
     sc.sort(key=lambda t: (-t[0], t[1]))
     p = [a for a, _ in sc]
     if len(games) < 20:  # tiny brief-style example: plain probability cut
